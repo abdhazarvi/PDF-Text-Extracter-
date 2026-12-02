@@ -16,8 +16,6 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.coroutines.coroutineContext
-import kotlin.math.abs
-import kotlin.math.max
 
 enum class ExtractMode { AUTO, TEXT, OCR }
 
@@ -68,7 +66,7 @@ class PdfProcessor(private val context: Context) {
                         coroutineContext.ensureActive()
                         stripper.startPage = page
                         stripper.endPage = page
-                        native[page] = stripper.getText(doc).trim()
+                        native[page] = ArabicText.repair(stripper.getText(doc)).trim()
                     }
                 }
             }
@@ -115,13 +113,15 @@ class PdfProcessor(private val context: Context) {
                             if (it != null) {
                                 it.begin()
                                 do {
-                                    val text = it.getUTF8Text(TessBaseAPI.PageIteratorLevel.RIL_WORD)?.trim().orEmpty()
+                                    val text = ArabicText.normalize(
+                                        it.getUTF8Text(TessBaseAPI.PageIteratorLevel.RIL_WORD)?.trim().orEmpty()
+                                    )
                                     if (text.isNotBlank()) {
                                         val rect = it.getBoundingRect(TessBaseAPI.PageIteratorLevel.RIL_WORD)
                                         words += WordBox(
                                             text, rect.left, rect.top, rect.right, rect.bottom,
                                             it.confidence(TessBaseAPI.PageIteratorLevel.RIL_WORD),
-                                            isRtl(text)
+                                            ArabicText.hasRtl(text)
                                         )
                                     }
                                 } while (it.next(TessBaseAPI.PageIteratorLevel.RIL_WORD))
@@ -151,27 +151,28 @@ class PdfProcessor(private val context: Context) {
         }
     }
 
-    private fun isRtl(text: String): Boolean =
-        text.any { c -> (c.code in 0x0590..0x08FF) || (c.code in 0xFB1D..0xFEFF) }
-
     private fun orderIntoLines(words: List<WordBox>): List<List<WordBox>> {
         if (words.isEmpty()) return emptyList()
         val lines = mutableListOf<MutableList<WordBox>>()
-        for (word in words.sortedWith(compareBy<WordBox> { it.top }.thenBy { it.left })) {
-            val center = (word.top + word.bottom) / 2
+        for (word in words.sortedBy { it.top }) {
             val current = lines.lastOrNull()
-            val currentCenter = current?.map { (it.top + it.bottom) / 2 }?.average()?.toInt()
-            val tolerance = max(12, (word.bottom - word.top) * 2 / 3)
-            if (current != null && currentCenter != null && abs(center - currentCenter) <= tolerance) {
-                current += word
-            } else {
-                lines += mutableListOf(word)
-            }
+            if (current == null || !sameLine(current, word)) lines += mutableListOf(word)
+            else current += word
         }
         return lines.map { line ->
-            val rtl = line.count(WordBox::rtl) > line.size / 2
+            val rtl = line.count(WordBox::rtl) * 2 > line.size
             if (rtl) line.sortedByDescending(WordBox::left) else line.sortedBy(WordBox::left)
         }
+    }
+
+    /** Two words share a line when their vertical spans overlap by at least half. */
+    private fun sameLine(line: List<WordBox>, word: WordBox): Boolean {
+        val top = line.minOf { it.top }
+        val bottom = line.maxOf { it.bottom }
+        val overlap = minOf(bottom, word.bottom) - maxOf(top, word.top)
+        if (overlap <= 0) return false
+        val shortest = minOf(bottom - top, word.bottom - word.top).coerceAtLeast(1)
+        return overlap * 2 >= shortest
     }
 
     fun toJson(results: List<DocumentResult>): String {
